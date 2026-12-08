@@ -1,0 +1,23 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24"
+    android:tint="?attr/colorControlNormal">
+    <!-- Plug + signal: represents an exposed remote (MCP) connection -->
+    <path
+        android:fillColor="@android:color/white"
+        android:pathData="M7,2 L7,6 M11,2 L11,6" />
+    <path
+        android:fillColor="@android:color/white"
+        android:pathData="M5,6 h8 v4 a4,4 0 0 1 -4,4 a4,4 0 0 1 -4,-4 z" />
+    <path
+        android:fillColor="@android:color/white"
+        android:pathData="M9,14 L9,18" />
+    <path
+        android:fillColor="@android:color/white"
+        android:pathData="M16,8 a5,5 0 0 1 0,8" />
+    <path
+        android:fillColor="@android:color/white"
+        android:pathData="M18.5,6 a8,8 0 0 1 0,12" />
+</vector>
