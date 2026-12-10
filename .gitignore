@@ -7,5 +7,8 @@
 # Ignore Kotlin directory
 .kotlin
 
-# Ignore Gradle build output directory
-build
+# Ignore Gradle build output directories.
+# NOTE: a bare "build" rule also hides source packages such as com/tom/rv2ide/build/config,
+# which silently drops required source files from commits. Re-include anything under src/.
+build/
+!**/src/**/build/

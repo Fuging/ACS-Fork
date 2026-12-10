@@ -17,36 +17,19 @@
 
 import com.tom.rv2ide.build.config.BuildConfig
 
+// NOTE: no `kotlin-android` plugin here on purpose. This project uses AGP's built-in Kotlin
+// support (the plugin is commented out in every other module) and applying it again fails the build.
 plugins {
   id("com.android.library")
-  id("kotlin-android")
 }
 
 android {
   namespace = "${BuildConfig.packageName}.mcp"
-
-  defaultConfig {
-    // cloudflared binaries are downloaded at runtime (first start) rather than
-    // bundled, to keep APK size down. See CloudflaredTunnelManager.
-    buildConfigField("boolean", "MCP_REQUIRE_AUTH", "true")
-  }
-
-  buildFeatures {
-    buildConfig = true
-  }
 }
 
 dependencies {
-  implementation(projects.core.common)
-  implementation(projects.core.projects)
-  implementation(projects.tooling.api)
-
-  // Minimal, pure-Java HTTP server — no native deps, works fine on Android.
+  // Small pure-Java HTTP server, no native deps.
   implementation("org.nanohttpd:nanohttpd:2.3.1")
 
-  implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
-  implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.6.3")
-
-  implementation(libs.androidx.core.ktx)
-  implementation(libs.androidx.appcompat)
+  implementation(libs.common.kotlin.coroutines.android)
 }

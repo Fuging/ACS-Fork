@@ -10,107 +10,111 @@ package com.tom.rv2ide.mcp.tools
 
 import com.tom.rv2ide.mcp.McpTool
 import com.tom.rv2ide.mcp.McpToolResult
+import com.tom.rv2ide.mcp.NO_PROJECT_RESULT
+import com.tom.rv2ide.mcp.ProjectDirProvider
+import com.tom.rv2ide.mcp.currentOrNull
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 
-/** Resolves a user-supplied relative path against [projectDir], refusing to escape it. */
-private fun resolveSafe(projectDir: File, relativePath: String): File? {
-  val candidate = File(projectDir, relativePath).canonicalFile
-  val root = projectDir.canonicalFile
-  return if (candidate.path == root.path || candidate.path.startsWith(root.path + File.separator)) {
-    candidate
-  } else {
-    null
-  }
-}
+private const val MAX_READ_BYTES = 2L * 1024 * 1024
+private const val MAX_LIST_ENTRIES = 2000
+private const val ESCAPES = "Path escapes the project directory."
 
-class FileListTool(private val projectDir: File) : McpTool {
+class FileListTool(private val projectDir: ProjectDirProvider) : McpTool {
   override val name = "file_list"
-  override val description = "List files and folders under a path inside the open project."
-  override val inputSchema: JSONObject =
-      JSONObject()
-          .put("type", "object")
-          .put(
-              "properties",
-              JSONObject().put(
-                  "path",
-                  JSONObject().put("type", "string").put("description", "Relative path, default '.'").put("default", "."),
-              ),
-          )
-
-  override suspend fun call(arguments: JSONObject): McpToolResult =
-      withContext(Dispatchers.IO) {
-        val relative = arguments.optString("path", ".")
-        val dir = resolveSafe(projectDir, relative)
-            ?: return@withContext McpToolResult("Path escapes the project directory.", isError = true)
-        if (!dir.exists()) return@withContext McpToolResult("No such path: $relative", isError = true)
-        if (!dir.isDirectory) return@withContext McpToolResult("Not a directory: $relative", isError = true)
-
-        val listing =
-            dir.listFiles()
-                ?.sortedBy { it.name }
-                ?.joinToString("\n") { f -> (if (f.isDirectory) "${f.name}/" else f.name) }
-                ?: ""
-        McpToolResult(listing)
-      }
-}
-
-class FileReadTool(private val projectDir: File) : McpTool {
-  override val name = "file_read"
-  override val description = "Read a text file's contents from inside the open project."
-  override val inputSchema: JSONObject =
-      JSONObject()
-          .put("type", "object")
-          .put("properties", JSONObject().put("path", JSONObject().put("type", "string")))
-          .put("required", listOf("path"))
-
-  override suspend fun call(arguments: JSONObject): McpToolResult =
-      withContext(Dispatchers.IO) {
-        val relative = arguments.optString("path").ifBlank {
-          return@withContext McpToolResult("Missing required 'path' argument.", isError = true)
-        }
-        val file = resolveSafe(projectDir, relative)
-            ?: return@withContext McpToolResult("Path escapes the project directory.", isError = true)
-        if (!file.exists() || !file.isFile) {
-          return@withContext McpToolResult("No such file: $relative", isError = true)
-        }
-        // Simple guardrail against accidentally dumping huge binaries into the chat.
-        if (file.length() > 2 * 1024 * 1024) {
-          return@withContext McpToolResult("File too large to read (> 2MB): $relative", isError = true)
-        }
-        McpToolResult(file.readText())
-      }
-}
-
-class FileWriteTool(private val projectDir: File) : McpTool {
-  override val name = "file_write"
-  override val description = "Create or overwrite a text file inside the open project."
+  override val description = "List files and folders under a path inside the open project (folders end with '/')."
   override val inputSchema: JSONObject =
       JSONObject()
           .put("type", "object")
           .put(
               "properties",
               JSONObject()
-                  .put("path", JSONObject().put("type", "string"))
-                  .put("content", JSONObject().put("type", "string")),
+                  .put(
+                      "path",
+                      JSONObject()
+                          .put("type", "string")
+                          .put("description", "Relative path, default '.'")
+                          .put("default", "."),
+                  ),
           )
-          .put("required", listOf("path", "content"))
 
   override suspend fun call(arguments: JSONObject): McpToolResult =
       withContext(Dispatchers.IO) {
-        val relative = arguments.optString("path").ifBlank {
-          return@withContext McpToolResult("Missing required 'path' argument.", isError = true)
+        val root = projectDir.currentOrNull() ?: return@withContext NO_PROJECT_RESULT
+        val relative = arguments.optString("path", ".").ifBlank { "." }
+        val dir = resolveInside(root, relative) ?: return@withContext McpToolResult(ESCAPES, isError = true)
+        if (!dir.exists()) return@withContext McpToolResult("No such path: $relative", isError = true)
+        if (!dir.isDirectory) return@withContext McpToolResult("Not a directory: $relative", isError = true)
+
+        val children = dir.listFiles()?.sortedWith(compareBy({ !it.isDirectory }, { it.name })) ?: emptyList()
+        val lines = children.take(MAX_LIST_ENTRIES).map { if (it.isDirectory) "${it.name}/" else it.name }
+        val suffix = if (children.size > MAX_LIST_ENTRIES) "\n[... ${children.size - MAX_LIST_ENTRIES} more entries omitted ...]" else ""
+        McpToolResult(lines.joinToString("\n") + suffix)
+      }
+}
+
+class FileReadTool(private val projectDir: ProjectDirProvider) : McpTool {
+  override val name = "file_read"
+  override val description = "Read a UTF-8 text file (max 2 MB) from inside the open project."
+  override val inputSchema: JSONObject =
+      JSONObject()
+          .put("type", "object")
+          .put(
+              "properties",
+              JSONObject().put("path", JSONObject().put("type", "string").put("description", "Relative file path")),
+          )
+          .put("required", JSONArray(listOf("path")))
+
+  override suspend fun call(arguments: JSONObject): McpToolResult =
+      withContext(Dispatchers.IO) {
+        val relative = arguments.optString("path", "")
+        if (relative.isBlank()) return@withContext McpToolResult("Missing required 'path' argument.", isError = true)
+        val root = projectDir.currentOrNull() ?: return@withContext NO_PROJECT_RESULT
+        val file = resolveInside(root, relative) ?: return@withContext McpToolResult(ESCAPES, isError = true)
+        if (!file.isFile) return@withContext McpToolResult("No such file: $relative", isError = true)
+        if (file.length() > MAX_READ_BYTES) {
+          return@withContext McpToolResult("File too large to read (> 2 MB): $relative", isError = true)
+        }
+        try {
+          McpToolResult(file.readText(Charsets.UTF_8))
+        } catch (e: Exception) {
+          McpToolResult("Failed to read file: ${e.message}", isError = true)
+        }
+      }
+}
+
+class FileWriteTool(private val projectDir: ProjectDirProvider) : McpTool {
+  override val name = "file_write"
+  override val description = "Create or overwrite a UTF-8 text file inside the open project (parent folders are created)."
+  override val inputSchema: JSONObject =
+      JSONObject()
+          .put("type", "object")
+          .put(
+              "properties",
+              JSONObject()
+                  .put("path", JSONObject().put("type", "string").put("description", "Relative file path"))
+                  .put("content", JSONObject().put("type", "string").put("description", "Full new file content")),
+          )
+          .put("required", JSONArray(listOf("path", "content")))
+
+  override suspend fun call(arguments: JSONObject): McpToolResult =
+      withContext(Dispatchers.IO) {
+        val relative = arguments.optString("path", "")
+        if (relative.isBlank()) return@withContext McpToolResult("Missing required 'path' argument.", isError = true)
+        if (!arguments.has("content")) {
+          return@withContext McpToolResult("Missing required 'content' argument.", isError = true)
         }
         val content = arguments.optString("content", "")
-        val file = resolveSafe(projectDir, relative)
-            ?: return@withContext McpToolResult("Path escapes the project directory.", isError = true)
-
+        val root = projectDir.currentOrNull() ?: return@withContext NO_PROJECT_RESULT
+        val file = resolveInside(root, relative) ?: return@withContext McpToolResult(ESCAPES, isError = true)
+        if (file.isDirectory) return@withContext McpToolResult("Path is a directory: $relative", isError = true)
         try {
           file.parentFile?.mkdirs()
-          file.writeText(content)
-          McpToolResult("Wrote ${content.length} bytes to $relative")
+          file.writeText(content, Charsets.UTF_8)
+          McpToolResult("Wrote ${content.toByteArray(Charsets.UTF_8).size} bytes to $relative")
         } catch (e: Exception) {
           McpToolResult("Failed to write file: ${e.message}", isError = true)
         }

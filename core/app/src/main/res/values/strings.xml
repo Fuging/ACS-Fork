@@ -60,10 +60,10 @@
   <string name="mcp_action_copy_url">Copy URL</string>
   <string name="mcp_action_copy_token">Copy token</string>
   <string name="mcp_action_rotate_token">Rotate token</string>
-  <string name="mcp_label_url">Connector URL (paste into Claude\'s custom connector dialog)</string>
-  <string name="mcp_label_token">Bearer token (paste into the connector\'s Authorization header)</string>
+  <string name="mcp_label_url">Connector URL (contains the secret token: treat it like a password)</string>
+  <string name="mcp_label_token">Token (only needed if you send it as an Authorization: Bearer header to the URL without the token part)</string>
   <string name="mcp_copied">%1$s copied</string>
-  <string name="mcp_token_rotated">Token rotated — update it in Claude\'s connector settings</string>
+  <string name="mcp_token_rotated">Token rotated. The old URL no longer works: update the connector in Claude.</string>
   <string name="mcp_public_url_warning">This exposes terminal, build and file access on this device via a public internet URL. Anyone with the URL AND the token below can use it — keep the token secret, and Stop the server when you\'re done.</string>
   <string name="terminal_bstab">Terminal</string>
   <string name="terminal_new_session">New Terminal</string>

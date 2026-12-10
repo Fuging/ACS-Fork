@@ -9,6 +9,20 @@
 package com.tom.rv2ide.mcp
 
 import org.json.JSONObject
+import java.io.File
+
+/** Supplies the directory of the project that is open *right now* (evaluated on every call). */
+typealias ProjectDirProvider = () -> File
+
+/** Returns the open project's directory, or null if no project is open. */
+internal fun ProjectDirProvider.currentOrNull(): File? =
+    try {
+      invoke().takeIf { it.isDirectory }
+    } catch (e: Exception) {
+      null
+    }
+
+internal val NO_PROJECT_RESULT = McpToolResult("No project is currently open in ACS.", isError = true)
 
 /**
  * One callable MCP "tool". Each tool declares a JSON schema for its input and
@@ -26,8 +40,8 @@ interface McpTool {
   val inputSchema: JSONObject
 
   /**
-   * Executes the tool. Implementations should never throw — catch and return the
-   * error as a tool result so the client gets a structured response either way.
+   * Executes the tool. Implementations should not throw: return the error as a
+   * tool result so the client always gets a structured response.
    */
   suspend fun call(arguments: JSONObject): McpToolResult
 }

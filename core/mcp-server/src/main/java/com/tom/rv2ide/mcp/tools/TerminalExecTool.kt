@@ -10,26 +10,31 @@ package com.tom.rv2ide.mcp.tools
 
 import com.tom.rv2ide.mcp.McpTool
 import com.tom.rv2ide.mcp.McpToolResult
+import com.tom.rv2ide.mcp.NO_PROJECT_RESULT
+import com.tom.rv2ide.mcp.ProjectDirProvider
+import com.tom.rv2ide.mcp.currentOrNull
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
+import org.json.JSONArray
 import org.json.JSONObject
-import java.io.File
-import java.util.concurrent.TimeUnit
 
 /**
- * Runs a shell command inside the project's working directory using the same
- * shell environment Termux-based projects already use elsewhere in ACS.
+ * Runs a shell command inside the open project (or a sub-directory of it) using ACS's own shell
+ * environment ([shellPath] + [env], the same one the in-app terminal and Gradle tooling server use).
  *
- * This is the most powerful (and most dangerous) tool exposed by the MCP
- * server — it is gated by [com.tom.rv2ide.mcp.McpAuth] at the HTTP layer,
- * never by this class.
+ * This is the most powerful tool exposed by the MCP server. Access control is enforced at the
+ * HTTP layer ([com.tom.rv2ide.mcp.McpAuth]); the command itself is intentionally NOT restricted.
  */
-class TerminalExecTool(private val projectDir: File, private val shellPath: String) : McpTool {
+class TerminalExecTool(
+    private val projectDir: ProjectDirProvider,
+    private val shellPath: String,
+    private val env: Map<String, String>,
+) : McpTool {
 
   override val name = "terminal_exec"
   override val description =
-      "Run a shell command inside the currently open ACS project directory and return its output."
+      "Run a shell command in the open ACS project directory (bash, ACS/Termux environment) and " +
+          "return exit code plus combined stdout/stderr. stdin is empty, so interactive commands will not work."
 
   override val inputSchema: JSONObject =
       JSONObject()
@@ -39,47 +44,48 @@ class TerminalExecTool(private val projectDir: File, private val shellPath: Stri
               JSONObject()
                   .put("command", JSONObject().put("type", "string").put("description", "Shell command to run"))
                   .put(
+                      "cwd",
+                      JSONObject()
+                          .put("type", "string")
+                          .put("description", "Optional sub-directory of the project to run in (relative path)"),
+                  )
+                  .put(
                       "timeoutSeconds",
                       JSONObject()
                           .put("type", "integer")
-                          .put("description", "Max seconds to wait before killing the process")
+                          .put("description", "Seconds before the process is killed (1-600, default 60)")
                           .put("default", 60),
                   ),
           )
-          .put("required", listOf("command"))
+          .put("required", JSONArray(listOf("command")))
 
   override suspend fun call(arguments: JSONObject): McpToolResult =
       withContext(Dispatchers.IO) {
-        val command = arguments.optString("command").ifBlank {
+        val command = arguments.optString("command", "")
+        if (command.isBlank()) {
           return@withContext McpToolResult("Missing required 'command' argument.", isError = true)
         }
+        val root = projectDir.currentOrNull() ?: return@withContext NO_PROJECT_RESULT
+        val cwdArg = arguments.optString("cwd", "")
+        val workDir =
+            if (cwdArg.isBlank()) root
+            else resolveInside(root, cwdArg)?.takeIf { it.isDirectory }
+                ?: return@withContext McpToolResult(
+                    "'cwd' must be an existing directory inside the project.",
+                    isError = true,
+                )
         val timeoutSeconds = arguments.optInt("timeoutSeconds", 60).coerceIn(1, 600)
 
         try {
-          val process =
-              ProcessBuilder(shellPath, "-c", command)
-                  .directory(projectDir)
-                  .redirectErrorStream(true)
-                  .start()
-
-          val output = StringBuilder()
-          val finished =
-              withTimeoutOrNull(timeoutSeconds * 1000L) {
-                process.inputStream.bufferedReader().forEachLine { output.appendLine(it) }
-                process.waitFor()
-                true
-              }
-
-          if (finished == null) {
-            process.destroyForcibly()
-            return@withContext McpToolResult(
-                "Command timed out after ${timeoutSeconds}s. Partial output:\n$output",
+          val outcome = runProcess(listOf(shellPath, "-c", command), workDir, env, timeoutSeconds.toLong())
+          if (outcome.timedOut) {
+            McpToolResult(
+                "Command timed out after ${timeoutSeconds}s and was killed. Output so far:\n${outcome.output}",
                 isError = true,
             )
+          } else {
+            McpToolResult("exit_code=${outcome.exitCode}\n${outcome.output}", isError = outcome.exitCode != 0)
           }
-
-          val exitCode = process.exitValue()
-          McpToolResult("exit_code=$exitCode\n$output", isError = exitCode != 0)
         } catch (e: Exception) {
           McpToolResult("Failed to run command: ${e.message}", isError = true)
         }
