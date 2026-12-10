@@ -87,6 +87,15 @@ android {
           keyAlias = "androidcs"
           keyPassword = signing_keyPassword
       }
+
+      // Stable key for builds of this fork that cannot access the upstream signing secrets.
+      // Using the same key on every CI run lets each new APK be installed as an update over the previous one.
+      create("forkDebug") {
+          storeFile = file("${rootProject.projectDir}/signing/fork-debug.jks")
+          storePassword = "android"
+          keyAlias = "androiddebugkey"
+          keyPassword = "android"
+      }
   }
 
   androidResources { generateLocaleConfig = true }
@@ -98,7 +107,12 @@ android {
 
   buildTypes {
     debug {
-      signingConfig = signingConfigs.getByName("custom")
+      // The upstream key needs passwords that only exist in upstream's CI secrets.
+      val hasUpstreamKeyPasswords =
+          !System.getProperty("SIGNING_STORE_PASSWORD").isNullOrEmpty() &&
+              !System.getProperty("SIGNING_KEY_PASSWORD").isNullOrEmpty()
+      signingConfig =
+          signingConfigs.getByName(if (hasUpstreamKeyPasswords) "custom" else "forkDebug")
     }
 
     release {
