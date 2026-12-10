@@ -97,12 +97,12 @@ jobs:
 
       - name: Generating missing dirs
         run: |
-          mkdir -p /home/runner/work/android-code-studio/android-code-studio/core/app/build/intermediates/external_file_lib_dex_archives/debug/desugarDebugFileDependencies
-          mkdir -p /home/runner/work/android-code-studio/android-code-studio/core/app/build/intermediates/external_file_lib_dex_archives/release/desugarReleaseFileDependencies
-          mkdir -p /home/runner/work/android-code-studio/android-code-studio/core/app/build/intermediates/l8_art_profile/release/l8DexDesugarLibRelease
-          mkdir -p /home/runner/work/android-code-studio/android-code-studio/composite-builds/build-logic/desugaring-core
-          mkdir -p /home/runner/work/android-code-studio/android-code-studio/core/app/build/intermediates/l8_art_profile/release/l8DexDesugarLibRelease
-          touch /home/runner/work/android-code-studio/android-code-studio/core/app/build/intermediates/l8_art_profile/release/l8DexDesugarLibRelease/baseline-prof.txt
+          mkdir -p ${GITHUB_WORKSPACE}/core/app/build/intermediates/external_file_lib_dex_archives/debug/desugarDebugFileDependencies
+          mkdir -p ${GITHUB_WORKSPACE}/core/app/build/intermediates/external_file_lib_dex_archives/release/desugarReleaseFileDependencies
+          mkdir -p ${GITHUB_WORKSPACE}/core/app/build/intermediates/l8_art_profile/release/l8DexDesugarLibRelease
+          mkdir -p ${GITHUB_WORKSPACE}/composite-builds/build-logic/desugaring-core
+          mkdir -p ${GITHUB_WORKSPACE}/core/app/build/intermediates/l8_art_profile/release/l8DexDesugarLibRelease
+          touch ${GITHUB_WORKSPACE}/core/app/build/intermediates/l8_art_profile/release/l8DexDesugarLibRelease/baseline-prof.txt
           
 
       - name: Change Gradle wrapper permissions
