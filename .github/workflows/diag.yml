@@ -144,7 +144,7 @@ jobs:
               if l and l not in seen:
                   seen.add(l); out.append(l[:600])
           for l in lines:
-              if re.match(r'^e: ', l) or re.search(r'\berror:', l) or re.search(r'> Task \S+ FAILED', l) or 'AAPT' in l and 'error' in l.lower():
+              if re.match(r'^e: ', l) or re.search(r'\berror:', l) or re.search(r'> Task \S+ FAILED', l) or 'AAPT' in l and 'error' in l.lower() or re.search(r'Task :core:app:(ensure\w*FileDependencyDexDir|desugar\w*FileDependencies|mergeExtDex\w*)', l):
                   add(l)
           i = 0
           while i < len(lines):
