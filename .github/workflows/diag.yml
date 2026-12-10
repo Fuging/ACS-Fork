@@ -1,0 +1,159 @@
+name: Diagnose build (error summary)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build_release_apk:
+    name: Build APK
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Cancel previous runs (diag)
+        uses: styfle/cancel-workflow-action@0.12.1
+        with:
+          access_token: ${{ github.token }}
+          
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: 'recursive'
+          fetch-depth: 0
+
+      - name: Determine Build Type Configuration
+        run: |
+          SELECTED_TYPE="${{ github.event.inputs.build_type }}"
+          BUILD_TYPE="${SELECTED_TYPE:-Debug}"
+          echo "BUILD_TYPE=$BUILD_TYPE" >> $GITHUB_ENV
+          echo "BUILD_TYPE_LOWER=$(echo "$BUILD_TYPE" | tr '[:upper:]' '[:lower:]')" >> $GITHUB_ENV
+          INPUT_VERSION="${{ github.event.inputs.version }}"
+          RAW_VERSION="${INPUT_VERSION:-v1.0.0+gh.r05}"
+          CLEAN_VERSION="${RAW_VERSION#v}"
+          echo "VERSION=$RAW_VERSION" >> $GITHUB_ENV
+          echo "MAIN_VERSION=${CLEAN_VERSION%%+*}" >> $GITHUB_ENV
+          echo "REVISION_NUM=${CLEAN_VERSION##*.r}" >> $GITHUB_ENV
+          INPUT_VERSION_CODE="${{ github.event.inputs.version_code }}"
+          DEFAULT_CODE=$(( ${CLEAN_VERSION%%.*} * 1000 + 10 * 10#${CLEAN_VERSION##*.r} ))
+          echo "VERSION_CODE=${INPUT_VERSION_CODE:-$DEFAULT_CODE}" >> $GITHUB_ENV
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          java-version: '21'
+          distribution: 'adopt'
+
+      - name: Install Android SDK platform 37
+        run: |
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKMANAGER" --licenses > /dev/null || true
+          "$SDKMANAGER" --list 2>/dev/null | grep -i "platforms;android-37" || true
+          for pkg in "platforms;android-37.0" "platforms;android-37"; do
+            "$SDKMANAGER" "$pkg" && break
+          done
+          cd "$ANDROID_HOME/platforms"
+          ls
+          if [ ! -d android-37 ] && [ -d android-37.0 ]; then
+            ln -s android-37.0 android-37
+          fi
+          test -f android-37/android.jar
+
+      - name: Generating missing dirs
+        run: |
+          mkdir -p /home/runner/work/android-code-studio/android-code-studio/core/app/build/intermediates/external_file_lib_dex_archives/debug/desugarDebugFileDependencies
+          mkdir -p /home/runner/work/android-code-studio/android-code-studio/core/app/build/intermediates/external_file_lib_dex_archives/release/desugarReleaseFileDependencies
+          mkdir -p /home/runner/work/android-code-studio/android-code-studio/core/app/build/intermediates/l8_art_profile/release/l8DexDesugarLibRelease
+          mkdir -p /home/runner/work/android-code-studio/android-code-studio/composite-builds/build-logic/desugaring-core
+          mkdir -p /home/runner/work/android-code-studio/android-code-studio/core/app/build/intermediates/l8_art_profile/release/l8DexDesugarLibRelease
+          touch /home/runner/work/android-code-studio/android-code-studio/core/app/build/intermediates/l8_art_profile/release/l8DexDesugarLibRelease/baseline-prof.txt
+          
+
+      - name: Change Gradle wrapper permissions
+        run: chmod +x ./gradlew
+
+      - name: Restore cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ runner.os }}-gradle-v2-${{ hashFiles('**/*.gradle*') }}
+          restore-keys: |
+            ${{ runner.os }}-gradle-
+
+      - name: Generate no-sign init script
+        run: |
+          cat > ~/no-sign.init.gradle << 'EOF'
+          gradle.projectsEvaluated {
+              rootProject.allprojects { p ->
+                  def s = p.extensions.findByName("signing")
+                  if (s != null) {
+                      s.required = false
+                  }
+              }
+          }
+          EOF
+
+      - name: Build and publish sora-editor to Maven Local
+        run: |
+          git clone --depth 1 https://github.com/nullij/sora-editor.git ~/sora-editor
+          cd ~/sora-editor
+          VERSIONS_FILE=build-logic/convention/src/main/kotlin/Versions.kt
+          sed -i 's/private const val version = "0.24.6"/private const val version = "0.24.7-acs"/' "$VERSIONS_FILE"
+          sed -i 's/const val versionCode = 95/const val versionCode = 96/' "$VERSIONS_FILE"
+          grep -nE 'const val (version|versionCode) =' "$VERSIONS_FILE"
+          chmod +x ./gradlew
+          ./gradlew :editor:publishToMavenLocal -I ~/no-sign.init.gradle
+          find ~/.m2/repository -name "*.pom" | grep -i editor
+
+      - name: Point editor version to snapshot
+        run: |
+          for f in $(find . -name "libs.versions.toml" -not -path "*/build/*"); do
+            sed -i 's/^\(editor = \)"0.24.7-acs"/\1"0.24.7-acs-SNAPSHOT"/' "$f"
+            grep -n '^editor = ' "$f"
+          done
+
+      - name: Create local.properties
+        run: |
+          echo "signing.storeFile=signing/signing-key.jks" >> local.properties
+          echo "signing.storePassword=${{ secrets.SIGNING_SK_PASSWORD }}" >> local.properties
+          echo "signing.keyAlias=androidcs" >> local.properties
+          echo "signing.keyPassword=${{ secrets.SIGNING_SK_PASSWORD }}" >> local.properties
+
+      - name: Assemble APK (diagnostic, collects all errors)
+        run: |
+          set +e
+          env PROJECT_CONFIG_KT_BASE_VERSION_CODE="$VERSION_CODE" REVISION_NUM="$REVISION_NUM" MAIN_VERSION="$MAIN_VERSION" \
+            ./gradlew assembleDebug --continue --console=plain \
+            -DMAIN_VERSION="$MAIN_VERSION" -DREVISION_NUM="$REVISION_NUM" -DANDROID_VERSION_CODE="$VERSION_CODE" \
+            -DPROJECT_CONFIG_KT_BASE_VERSION_CODE="$VERSION_CODE" 2>&1 | tee /tmp/build.log
+          echo "GRADLE_EXIT=${PIPESTATUS[0]}" >> "$GITHUB_ENV"
+          exit 0
+
+      - name: Publish error summary as annotation
+        if: always()
+        run: |
+          python3 - << 'PY'
+          import re
+          lines = open('/tmp/build.log', errors='replace').read().splitlines()
+          out, seen = [], set()
+          def add(l):
+              l = l.rstrip()
+              if l and l not in seen:
+                  seen.add(l); out.append(l[:600])
+          for l in lines:
+              if re.match(r'^e: ', l) or re.search(r'\berror:', l) or re.search(r'> Task \S+ FAILED', l) or 'AAPT' in l and 'error' in l.lower():
+                  add(l)
+          i = 0
+          while i < len(lines):
+              if lines[i].startswith('* What went wrong'):
+                  j = i
+                  while j < len(lines) and not lines[j].startswith('* Try'):
+                      add(lines[j]); j += 1
+                  i = j
+              i += 1
+          text = '\n'.join(out[:140]) or '(no error lines matched; build.log tail follows)\n' + '\n'.join(lines[-60:])
+          text = text.replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A')
+          print('::error title=Gradle diagnostics (exit ' + __import__('os').environ.get('GRADLE_EXIT','?') + ')::' + text[:30000])
+          PY
+          test "${GRADLE_EXIT:-1}" = "0"
