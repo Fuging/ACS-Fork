@@ -310,17 +310,21 @@ dependencies {
 // but every "desugar*" task is disabled above (and the app has no external file dependencies anyway),
 // so nothing ever creates that directory. Create it right before the merge task validates its inputs
 // instead of relying on CI scripts to mkdir it from outside Gradle.
-tasks.matching { it.name.startsWith("mergeExtDex") }.configureEach {
-  val variant = name.removePrefix("mergeExtDex")
-  val producerName = "desugar${variant}FileDependencies"
-  val dexDir =
-      layout.buildDirectory.dir(
-          "intermediates/external_file_lib_dex_archives/${variant.replaceFirstChar { it.lowercase() }}/$producerName"
-      )
-  val ensureDir =
-      project.tasks.register("ensure${variant}FileDependencyDexDir") {
-        if (project.tasks.names.contains(producerName)) mustRunAfter(producerName)
-        doLast { dexDir.get().asFile.mkdirs() }
+afterEvaluate {
+  tasks.names
+      .filter { it.startsWith("mergeExtDex") }
+      .forEach { mergeName ->
+        val variant = mergeName.removePrefix("mergeExtDex")
+        val producerName = "desugar${variant}FileDependencies"
+        val dexDir =
+            layout.buildDirectory.dir(
+                "intermediates/external_file_lib_dex_archives/${variant.replaceFirstChar { it.lowercase() }}/$producerName"
+            )
+        val ensureDir =
+            tasks.register("ensure${variant}FileDependencyDexDir") {
+              if (tasks.names.contains(producerName)) mustRunAfter(producerName)
+              doLast { dexDir.get().asFile.mkdirs() }
+            }
+        tasks.named(mergeName) { dependsOn(ensureDir) }
       }
-  dependsOn(ensureDir)
 }
