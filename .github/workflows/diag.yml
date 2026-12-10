@@ -1,6 +1,8 @@
 name: Diagnose build (error summary)
 
 on:
+  push:
+    branches: ["diag/**"]
   workflow_dispatch:
 
 jobs:
