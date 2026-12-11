@@ -1,0 +1,80 @@
+name: Build cloudflared for ACS (Android DNS patch)
+
+# Android has no /etc/resolv.conf, so the upstream static cloudflared binary cannot resolve any
+# hostname ("lookup api.trycloudflare.com on [::1]:53: connection refused"). This workflow builds
+# cloudflared with Go's resolver patched to read $ACS_RESOLV_CONF (see tools/patch-go-resolv.py)
+# and publishes the binaries as a release that the MCP Server tab downloads at runtime.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ["cf/**"]
+
+permissions:
+  contents: write
+
+env:
+  RELEASE_TAG: mcp-cloudflared
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout (for tools/)
+        uses: actions/checkout@v4
+
+      - name: Fetch latest cloudflared source
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG=$(gh api repos/cloudflare/cloudflared/releases/latest --jq .tag_name)
+          echo "CF_TAG=$TAG" >> "$GITHUB_ENV"
+          git clone --depth 1 --branch "$TAG" https://github.com/cloudflare/cloudflared.git cloudflared-src
+          head -5 cloudflared-src/go.mod
+
+      - name: Set up Go (version from cloudflared's go.mod)
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: cloudflared-src/go.mod
+          cache: false
+
+      - name: Patch Go resolver
+        run: |
+          go version
+          python3 tools/patch-go-resolv.py "$(go env GOROOT)"
+
+      - name: Build
+        working-directory: cloudflared-src
+        run: |
+          mkdir -p ../dist
+          build() { # name goarch goarm
+            CGO_ENABLED=0 GOOS=linux GOARCH="$2" GOARM="$3" go build -trimpath \
+              -ldflags "-s -w -X main.Version=${CF_TAG}-acs -X main.BuildTime=$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+              -o "../dist/cloudflared-linux-$1" ./cmd/cloudflared
+          }
+          build arm64 arm64 ""
+          build arm arm 7
+          build amd64 amd64 ""
+          cd ../dist
+          for f in cloudflared-linux-*; do sha256sum "$f" | cut -d' ' -f1 > "$f.sha256"; done
+          ls -la; file cloudflared-linux-* || true
+
+      - name: Smoke test - the real binary must send DNS queries to $ACS_RESOLV_CONF's nameserver
+        run: |
+          printf 'nameserver 127.0.0.1\n' > /tmp/acs-resolv.conf
+          sudo python3 tools/fake-dns.py 20 > /tmp/fakedns.log 2>&1 &
+          sleep 1
+          dist/cloudflared-linux-amd64 --version
+          (ACS_RESOLV_CONF=/tmp/acs-resolv.conf timeout 12 dist/cloudflared-linux-amd64 tunnel --no-autoupdate --protocol http2 --url http://127.0.0.1:9 > /tmp/cf.log 2>&1 || true)
+          echo "--- fake DNS log"; cat /tmp/fakedns.log
+          echo "--- cloudflared log (tail)"; tail -15 /tmp/cf.log
+          grep -q "api.trycloudflare.com" /tmp/fakedns.log
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete "$RELEASE_TAG" --cleanup-tag --yes || true
+          gh release create "$RELEASE_TAG" dist/* --prerelease \
+            --title "cloudflared ${CF_TAG} (Android DNS patch)" \
+            --notes "cloudflared ${CF_TAG} built with Go's DNS resolver patched to read \$ACS_RESOLV_CONF. Used by the ACS MCP Server tab. Built by .github/workflows/build-cloudflared.yml."
