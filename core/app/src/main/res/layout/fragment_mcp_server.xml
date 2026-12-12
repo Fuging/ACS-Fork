@@ -31,6 +31,14 @@
             android:layout_marginTop="16dp"
             android:text="@string/mcp_action_start" />
 
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/mcp_open_log_button"
+            style="?attr/materialButtonOutlinedStyle"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:text="@string/mcp_action_open_log" />
+
         <com.google.android.material.textview.MaterialTextView
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"

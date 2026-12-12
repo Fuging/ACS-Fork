@@ -43,6 +43,7 @@ class McpServerFragment : Fragment(R.layout.fragment_mcp_server) {
   private lateinit var copyUrlButton: MaterialButton
   private lateinit var copyTokenButton: MaterialButton
   private lateinit var rotateTokenButton: MaterialButton
+  private lateinit var openLogButton: MaterialButton
 
   private val stateListener: (McpServerState) -> Unit = { renderState(it) }
 
@@ -62,6 +63,7 @@ class McpServerFragment : Fragment(R.layout.fragment_mcp_server) {
     copyUrlButton = view.findViewById(R.id.mcp_copy_url_button)
     copyTokenButton = view.findViewById(R.id.mcp_copy_token_button)
     rotateTokenButton = view.findViewById(R.id.mcp_rotate_token_button)
+    openLogButton = view.findViewById(R.id.mcp_open_log_button)
 
     warningText.text = getString(R.string.mcp_public_url_warning)
 
@@ -77,6 +79,10 @@ class McpServerFragment : Fragment(R.layout.fragment_mcp_server) {
     rotateTokenButton.setOnClickListener {
       controller.rotateToken()
       Toast.makeText(requireContext(), R.string.mcp_token_rotated, Toast.LENGTH_LONG).show()
+    }
+
+    openLogButton.setOnClickListener {
+      McpLogDialogFragment().show(parentFragmentManager, "mcp_log")
     }
 
     controller.addListener(stateListener)

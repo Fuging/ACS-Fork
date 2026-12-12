@@ -38,6 +38,7 @@ class McpHttpServer(
     tools: List<McpTool>,
 ) : NanoHTTPD("127.0.0.1", port) {
 
+  private val log = McpLog.get()
   private val toolsList = tools
   private val toolsByName = tools.associateBy { it.name }
 
@@ -47,6 +48,21 @@ class McpHttpServer(
   private var lockedUntil = 0L
 
   override fun serve(session: IHTTPSession): Response {
+    val started = System.nanoTime()
+    val response =
+        try {
+          handle(session)
+        } catch (t: Throwable) {
+          log.e(TAG, "Unhandled error while serving ${session.method} ${session.uri}", t)
+          plain(Response.Status.INTERNAL_ERROR, "Internal error.")
+        }
+    val millis = (System.nanoTime() - started) / 1_000_000
+    // The logger masks the token segment of /mcp/<token>.
+    log.i(TAG, "${session.method} ${session.uri} -> ${response.status.requestStatus} (${millis} ms)")
+    return response
+  }
+
+  private fun handle(session: IHTTPSession): Response {
     val path = session.uri.trimEnd('/')
     val isMcpPath = path == MCP_PATH || path.startsWith("$MCP_PATH/")
     if (!isMcpPath) {
@@ -75,7 +91,10 @@ class McpHttpServer(
   private fun checkCredentials(session: IHTTPSession, urlToken: String?): Auth {
     val now = System.currentTimeMillis()
     synchronized(lock) {
-      if (now < lockedUntil) return Auth.LOCKED_OUT
+      if (now < lockedUntil) {
+        log.w(TAG, "Request refused: locked out")
+        return Auth.LOCKED_OUT
+      }
     }
     val ok =
         if (urlToken != null) auth.isValidToken(urlToken)
@@ -83,9 +102,14 @@ class McpHttpServer(
     synchronized(lock) {
       if (ok) {
         failures = 0
-      } else if (++failures >= MAX_FAILURES) {
-        lockedUntil = now + LOCKOUT_MS
-        failures = 0
+      } else {
+        failures++
+        log.w(TAG, "Authentication failed ($failures/$MAX_FAILURES)")
+        if (failures >= MAX_FAILURES) {
+          lockedUntil = now + LOCKOUT_MS
+          failures = 0
+          log.w(TAG, "Too many failed attempts: locked out for ${LOCKOUT_MS / 1000}s")
+        }
       }
     }
     return if (ok) Auth.OK else Auth.DENIED
@@ -126,6 +150,7 @@ class McpHttpServer(
 
     val id = message.get("id")
     val params = message.optJSONObject("params") ?: JSONObject()
+    if (method != "tools/call") log.i(TAG, "rpc $method")
     return try {
       when (method) {
         "initialize" -> rpcResult(id, initializeResult(params))
@@ -135,6 +160,7 @@ class McpHttpServer(
         else -> rpcError(id, -32601, "Method not found: $method")
       }
     } catch (e: Exception) {
+      log.e(TAG, "rpc $method failed", e)
       rpcError(id, -32603, "Internal error: ${e.message}")
     }
   }
@@ -144,15 +170,34 @@ class McpHttpServer(
     val tool = toolsByName[toolName] ?: return rpcError(id, -32602, "Unknown tool: $toolName")
     val arguments = params.optJSONObject("arguments") ?: JSONObject()
 
+    val started = System.nanoTime()
     val result =
         try {
           runBlocking { tool.call(arguments) }
         } catch (e: Exception) {
+          log.e(TAG, "Tool '$toolName' threw", e)
           McpToolResult("Tool '$toolName' failed: ${e.message}", isError = true)
         }
+    val millis = (System.nanoTime() - started) / 1_000_000
+    log.i(
+        TAG,
+        "tool $toolName ${summarize(arguments)} -> ${if (result.isError) "ERROR" else "ok"} " +
+            "(${millis} ms, ${result.text.length} chars of output)",
+    )
 
     val content = JSONArray().put(JSONObject().put("type", "text").put("text", result.text))
     return rpcResult(id, JSONObject().put("content", content).put("isError", result.isError))
+  }
+
+  /** Short, log-safe description of tool arguments (file contents are reduced to their length). */
+  private fun summarize(args: JSONObject): String {
+    val copy = JSONObject()
+    for (key in args.keys()) {
+      val value = args.opt(key)
+      copy.put(key, if (key == "content" && value is String) "<${value.length} chars>" else value)
+    }
+    val text = copy.toString()
+    return if (text.length > 300) text.take(300) + "..." else text
   }
 
   private fun initializeResult(params: JSONObject): JSONObject {
@@ -266,6 +311,7 @@ class McpHttpServer(
   }
 
   companion object {
+    private const val TAG = "mcp"
     private const val MCP_PATH = "/mcp"
     private const val MAX_FAILURES = 5
     private const val LOCKOUT_MS = 60_000L

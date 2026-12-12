@@ -43,6 +43,7 @@ sealed class McpServerState {
  */
 class McpServerController private constructor(appContext: Context) {
 
+  private val log = McpLog.get().also { it.init(appContext) }
   private val auth = McpAuth(appContext)
   private val tunnel = CloudflaredTunnelManager(appContext)
   private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -82,6 +83,10 @@ class McpServerController private constructor(appContext: Context) {
       state = McpServerState.Starting
     }
 
+    log.i(TAG, "Start requested. shell=$shellPath, cloudflared(terminal)=$cloudflaredPath")
+    log.i(TAG, "Gradle args: ${gradleArgs.joinToString(" ")}")
+    log.i(TAG, "env: HOME=${env["HOME"]}, JAVA_HOME=${env["JAVA_HOME"]}, ANDROID_HOME=${env["ANDROID_HOME"]}")
+
     scope.launch {
       val tools = McpHttpServer.defaultTools(projectDir, shellPath, env, gradleArgs)
       // Port 0 = let the OS pick a free port, so a stale socket or another dev server can't collide.
@@ -90,31 +95,47 @@ class McpServerController private constructor(appContext: Context) {
         httpServer.start(START_TIMEOUT_MS, true)
         server = httpServer
         val port = httpServer.listeningPort
+        log.i(TAG, "HTTP server listening on 127.0.0.1:$port")
 
-        val tunnelResult = tunnel.start(port, cloudflaredPath?.let { File(it) }, env)
+        val tunnelResult =
+            tunnel.start(port, cloudflaredPath?.let { File(it) }, env) { exitCode -> onTunnelDied(exitCode) }
         if (tunnelResult.isFailure) {
+          val detail = tunnelResult.exceptionOrNull()?.message
+          log.e(TAG, "Tunnel could not be started: $detail")
           httpServer.stopServer()
           server = null
-          state = McpServerState.Failed(tunnelResult.exceptionOrNull()?.message ?: "Tunnel failed to start.")
+          state = McpServerState.Failed(shortMessage(detail, "tunnel failed to start"))
           return@launch
         }
 
-        state =
-            McpServerState.Running(
-                publicUrl = tunnelResult.getOrThrow(),
-                localPort = port,
-                token = auth.getOrCreateToken(),
-            )
+        val publicUrl = tunnelResult.getOrThrow()
+        log.i(TAG, "Server is up. Public host: $publicUrl")
+        state = McpServerState.Running(publicUrl = publicUrl, localPort = port, token = auth.getOrCreateToken())
       } catch (e: Exception) {
+        log.e(TAG, "Failed to start the MCP server", e)
         runCatching { httpServer.stopServer() }
         tunnel.stop()
         server = null
-        state = McpServerState.Failed(e.message ?: "Failed to start MCP server.")
+        state = McpServerState.Failed(shortMessage(e.message, "failed to start the MCP server"))
       }
     }
   }
 
+  /** cloudflared died after the tunnel was up: the public URL is dead, so shut everything down. */
+  private fun onTunnelDied(exitCode: Int) {
+    if (state !is McpServerState.Running) return
+    log.e(TAG, "The tunnel process died unexpectedly (exit code $exitCode). Stopping the server.")
+    server?.stopServer()
+    server = null
+    state = McpServerState.Failed("tunnel stopped unexpectedly (exit code $exitCode)")
+  }
+
+  /** First non-blank line, trimmed to fit the status line; the full text is in the log. */
+  private fun shortMessage(text: String?, fallback: String): String =
+      text?.lineSequence()?.map { it.trim() }?.firstOrNull { it.isNotEmpty() }?.take(180) ?: fallback
+
   fun stop() {
+    log.i(TAG, "Stop requested")
     tunnel.stop()
     server?.stopServer()
     server = null
@@ -124,6 +145,7 @@ class McpServerController private constructor(appContext: Context) {
   /** Issues a new token (old URL/token stop working immediately) and refreshes a running state. */
   fun rotateToken(): String {
     val fresh = auth.rotateToken()
+    log.i(TAG, "Token rotated; the previous URL and token no longer work")
     val current = state
     if (current is McpServerState.Running) {
       state = current.copy(token = fresh)
@@ -132,6 +154,7 @@ class McpServerController private constructor(appContext: Context) {
   }
 
   companion object {
+    private const val TAG = "server"
     private const val START_TIMEOUT_MS = 5000
 
     @Volatile private var instance: McpServerController? = null

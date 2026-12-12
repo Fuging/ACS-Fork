@@ -34,9 +34,13 @@ class McpAuth(context: Context) {
   @Synchronized
   fun getOrCreateToken(): String {
     val existing = prefs.getString(KEY_TOKEN, null)
-    if (!existing.isNullOrBlank()) return existing
+    if (!existing.isNullOrBlank()) {
+      McpLog.get().addSecret(existing)
+      return existing
+    }
     val fresh = generateToken()
     prefs.edit().putString(KEY_TOKEN, fresh).apply()
+    McpLog.get().addSecret(fresh)
     return fresh
   }
 
@@ -45,6 +49,7 @@ class McpAuth(context: Context) {
   fun rotateToken(): String {
     val fresh = generateToken()
     prefs.edit().putString(KEY_TOKEN, fresh).apply()
+    McpLog.get().addSecret(fresh)
     return fresh
   }
 

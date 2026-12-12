@@ -54,7 +54,7 @@
   <string name="mcp_status_stopped">Stopped</string>
   <string name="mcp_status_starting">Starting server and tunnel…</string>
   <string name="mcp_status_running">Running</string>
-  <string name="mcp_status_failed">Failed: %1$s</string>
+  <string name="mcp_status_failed">Failed: %1$s\n(open the log for details)</string>
   <string name="mcp_action_start">Start</string>
   <string name="mcp_action_stop">Stop</string>
   <string name="mcp_action_copy_url">Copy URL</string>
@@ -62,6 +62,14 @@
   <string name="mcp_action_rotate_token">Rotate token</string>
   <string name="mcp_label_url">Connector URL (contains the secret token: treat it like a password)</string>
   <string name="mcp_label_token">Token (only needed if you send it as an Authorization: Bearer header to the URL without the token part)</string>
+  <string name="mcp_action_open_log">Open log</string>
+  <string name="mcp_log_title">MCP log</string>
+  <string name="mcp_log_file">File: %1$s</string>
+  <string name="mcp_log_copy_all">Copy all</string>
+  <string name="mcp_log_clear">Clear</string>
+  <string name="mcp_log_close">Close</string>
+  <string name="mcp_log_copied">Log copied (%1$d characters)</string>
+  <string name="mcp_log_empty">The log is empty</string>
   <string name="mcp_copied">%1$s copied</string>
   <string name="mcp_token_rotated">Token rotated. The old URL no longer works: update the connector in Claude.</string>
   <string name="mcp_public_url_warning">This exposes terminal, build and file access on this device via a public internet URL. Anyone with the URL AND the token below can use it — keep the token secret, and Stop the server when you\'re done.</string>
