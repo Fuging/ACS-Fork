@@ -1,0 +1,66 @@
+name: Tunnel probe (does a quick tunnel work from GitHub's network?)
+
+on:
+  push:
+    branches: ["probe/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download the DNS-patched cloudflared (amd64) from the release
+        run: |
+          B=https://github.com/${{ github.repository }}/releases/download/mcp-cloudflared
+          curl -fsSL -o cf "$B/cloudflared-linux-amd64"; chmod +x cf
+          echo "$(curl -fsSL "$B/cloudflared-linux-amd64.sha256")  cf" | sha256sum -c -
+          ./cf --version
+
+      - name: Raw API request (status line and headers only)
+        run: |
+          curl -sS -m 20 -D /tmp/raw_headers.txt -o /dev/null -X POST https://api.trycloudflare.com/tunnel || true
+          grep -iE '^(HTTP/|retry-after|cf-ray|content-type|server)' /tmp/raw_headers.txt | tee /tmp/raw.txt
+
+      - name: Create a quick tunnel three times and fetch it from the outside
+        run: |
+          python3 -m http.server 8765 --bind 127.0.0.1 >/dev/null 2>&1 &
+          sleep 1
+          : > /tmp/summary.txt
+          for i in 1 2 3; do
+            ACS_RESOLV_CONF=/etc/resolv.conf timeout 60 ./cf tunnel --no-autoupdate --protocol http2 --url http://127.0.0.1:8765 > /tmp/cf$i.log 2>&1 &
+            CPID=$!
+            URL=""
+            for s in $(seq 1 30); do
+              URL=$(grep -o 'https://[a-z0-9-]*\.trycloudflare\.com' /tmp/cf$i.log | grep -v '^https://api\.' | head -1 || true)
+              [ -n "$URL" ] && break
+              kill -0 $CPID 2>/dev/null || break
+              sleep 1
+            done
+            echo "attempt $i: url=[${URL}] (cloudflared alive: $(kill -0 $CPID 2>/dev/null && echo yes || echo no))" | tee -a /tmp/summary.txt
+            if [ -n "$URL" ]; then
+              for s in $(seq 1 15); do
+                code=$(curl -s -o /dev/null -m 6 -w '%{http_code}' "$URL/" || true)
+                echo "   GET $URL/ -> $code" | tee -a /tmp/summary.txt
+                [ "$code" = 200 ] && break
+                sleep 2
+              done
+            fi
+            kill $CPID 2>/dev/null || true; wait $CPID 2>/dev/null || true
+            sleep 4
+          done
+
+      - name: Publish what happened as an annotation
+        if: always()
+        run: |
+          python3 - << 'PY'
+          import glob
+          parts = ["== raw API response headers ==", open('/tmp/raw.txt').read().strip() if __import__('os').path.exists('/tmp/raw.txt') else '(none)', "", "== summary ==", open('/tmp/summary.txt').read().strip()]
+          for f in sorted(glob.glob('/tmp/cf[0-9].log')):
+              lines = open(f, errors='replace').read().splitlines()
+              parts += ["", "== " + f + " (last 8 lines) =="] + [l[:230] for l in lines[-8:]]
+          text = "\n".join(parts).replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A')
+          print("::notice title=Tunnel probe::" + text[:30000])
+          PY
