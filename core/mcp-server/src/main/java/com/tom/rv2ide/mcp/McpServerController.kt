@@ -117,8 +117,8 @@ class McpServerController private constructor(appContext: Context) {
 
         val publicUrl = tunnelResult.getOrThrow()
         val token = auth.getOrCreateToken()
-        state = McpServerState.Starting("waiting for the public URL to become reachable...")
-        awaitPublicUrl(publicUrl, token)
+        state = McpServerState.Starting("waiting for DNS of the new URL to propagate...")
+        awaitDnsPropagation(publicUrl)
         log.i(TAG, "Server is up. Public host: $publicUrl")
         state = McpServerState.Running(publicUrl = publicUrl, localPort = port, token = token)
       } catch (e: Exception) {
@@ -132,38 +132,63 @@ class McpServerController private constructor(appContext: Context) {
   }
 
   /**
-   * A fresh *.trycloudflare.com name needs ~10-20 s before it resolves everywhere. Before reporting
-   * "Running", send a GET to our own endpoint through the tunnel: the server answers 405 only if the
-   * request really travelled public URL -> Cloudflare -> tunnel -> this server (and passed auth).
-   * Gives up after [PUBLIC_URL_TIMEOUT_MS] with a warning; this device's DNS may lag behind others.
+   * A fresh *.trycloudflare.com name needs 10-60 s before DNS resolvers know it. Asking this phone's
+   * own resolver would be wrong twice over: it keeps answering "no such host" from its negative cache
+   * (so this check would fail long after the name works for everyone else) and it would make the
+   * phone remember that failure for the user's own browser too. So ask public DNS-over-HTTPS
+   * resolvers instead: they are reached by their well-known names and never see this phone's cache.
+   * Gives up after [DNS_TIMEOUT_MS] with a warning and carries on.
    */
-  private fun awaitPublicUrl(publicUrl: String, token: String) {
-    val deadline = System.currentTimeMillis() + PUBLIC_URL_TIMEOUT_MS
+  private fun awaitDnsPropagation(publicUrl: String) {
+    val host = java.net.URI(publicUrl).host ?: return
+    val started = System.currentTimeMillis()
     var attempt = 0
-    var lastNote = ""
-    while (System.currentTimeMillis() < deadline) {
+    while (System.currentTimeMillis() - started < DNS_TIMEOUT_MS) {
       attempt++
-      try {
-        val conn = java.net.URI("$publicUrl/mcp/$token").toURL().openConnection() as java.net.HttpURLConnection
-        conn.connectTimeout = 4000
-        conn.readTimeout = 4000
-        conn.requestMethod = "GET"
-        val code = conn.responseCode
-        conn.disconnect()
-        if (code == 405) {
-          log.i(TAG, "Public URL reachable end to end (attempt $attempt).")
+      for (endpoint in dohEndpoints) {
+        val answer = queryDoh(endpoint, host)
+        if (answer != null) {
+          log.i(TAG, "DNS for $host is live after ${(System.currentTimeMillis() - started) / 1000}s " +
+              "(${java.net.URI(endpoint).host} answered $answer).")
           return
         }
-        lastNote = "HTTP $code"
-      } catch (e: Exception) {
-        lastNote = e.javaClass.simpleName + ": " + (e.message ?: "")
       }
-      if (attempt % 3 == 1) log.i(TAG, "Public URL not reachable yet ($lastNote); waiting...")
-      Thread.sleep(2000)
+      if (attempt % 3 == 1) log.i(TAG, "DNS for $host is not published yet; waiting...")
+      Thread.sleep(3000)
     }
-    log.w(TAG, "Public URL still not reachable from this device after ${PUBLIC_URL_TIMEOUT_MS / 1000}s ($lastNote). " +
-        "It may still work for Claude; if the connector fails, press Stop and Start again.")
+    log.w(TAG, "DNS for $host could not be confirmed within ${DNS_TIMEOUT_MS / 1000}s. " +
+        "The tunnel is registered, so the URL usually starts working shortly; if Claude cannot connect, wait a minute and retry.")
   }
+
+  /** Returns the first A/AAAA record of [host] from a DNS-over-HTTPS JSON endpoint, or null. */
+  private fun queryDoh(endpoint: String, host: String): String? =
+      try {
+        val conn = java.net.URI("$endpoint?name=$host&type=A").toURL().openConnection() as java.net.HttpURLConnection
+        conn.connectTimeout = 4000
+        conn.readTimeout = 4000
+        conn.setRequestProperty("Accept", "application/dns-json")
+        if (conn.responseCode != 200) {
+          null
+        } else {
+          val body = conn.inputStream.bufferedReader().use { it.readText() }
+          conn.disconnect()
+          val json = org.json.JSONObject(body)
+          val answers = json.optJSONArray("Answer")
+          var found: String? = null
+          if (json.optInt("Status", -1) == 0 && answers != null) {
+            for (i in 0 until answers.length()) {
+              val record = answers.optJSONObject(i) ?: continue
+              if (record.optInt("type") == 1 || record.optInt("type") == 28) {
+                found = record.optString("data").ifEmpty { null }
+                if (found != null) break
+              }
+            }
+          }
+          found
+        }
+      } catch (e: Exception) {
+        null
+      }
 
   /** cloudflared died after the tunnel was up: the public URL is dead, so shut everything down. */
   private fun onTunnelDied(exitCode: Int) {
@@ -200,7 +225,11 @@ class McpServerController private constructor(appContext: Context) {
   companion object {
     private const val TAG = "server"
     private const val START_TIMEOUT_MS = 5000
-    private const val PUBLIC_URL_TIMEOUT_MS = 45_000L
+    private const val DNS_TIMEOUT_MS = 30_000L
+
+    /** DNS-over-HTTPS JSON endpoints used to see when a new tunnel name is published (public so tests can point elsewhere). */
+    @Volatile
+    var dohEndpoints: List<String> = listOf("https://cloudflare-dns.com/dns-query", "https://dns.google/resolve")
 
     @Volatile private var instance: McpServerController? = null
 
