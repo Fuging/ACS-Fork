@@ -53,6 +53,7 @@
   <string name="title_mcp_server">MCP Server</string>
   <string name="mcp_status_stopped">Stopped</string>
   <string name="mcp_status_starting">Starting server and tunnel…</string>
+  <string name="mcp_status_starting_detail">Starting: %1$s</string>
   <string name="mcp_status_running">Running</string>
   <string name="mcp_status_failed">Failed: %1$s\n(open the log for details)</string>
   <string name="mcp_action_start">Start</string>

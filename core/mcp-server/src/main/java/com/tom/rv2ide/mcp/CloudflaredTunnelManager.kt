@@ -11,6 +11,7 @@ package com.tom.rv2ide.mcp
 import android.content.Context
 import android.net.ConnectivityManager
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.net.HttpURLConnection
@@ -94,6 +95,10 @@ class CloudflaredTunnelManager(private val context: Context) {
 
   /**
    * Starts a quick tunnel to `http://127.0.0.1:<localPort>` and returns its public https base URL.
+   *
+   * Cloudflare's free quick-tunnel API sporadically answers `429 ... Tunnelstore request failed`
+   * (a rate limit that clears within seconds; verified from a separate network), so creation is
+   * retried a few times with growing pauses. [onProgress] reports what is happening for the UI, and
    * [onExit] is called (from a background thread) if cloudflared dies later, after it was ready.
    */
   suspend fun start(
@@ -101,105 +106,165 @@ class CloudflaredTunnelManager(private val context: Context) {
       preferredBinary: File?,
       env: Map<String, String>,
       onExit: ((Int) -> Unit)? = null,
+      onProgress: (String) -> Unit = {},
   ): Result<String> =
       withContext(Dispatchers.IO) {
         stop()
         stopping = false
+        onProgress("preparing cloudflared...")
         val binary = ensureBinary(preferredBinary).getOrElse { return@withContext Result.failure(it) }
 
+        val tunnelEnv: Map<String, String>
         try {
-          val tunnelEnv = HashMap<String, String>(env)
-          val resolv = writeResolvConf()
-          tunnelEnv["ACS_RESOLV_CONF"] = resolv.absolutePath
+          val env2 = HashMap<String, String>(env)
+          env2["ACS_RESOLV_CONF"] = writeResolvConf().absolutePath
           // Go's Linux build does not know Android's certificate store.
-          if (File(ANDROID_CA_DIR).isDirectory) tunnelEnv["SSL_CERT_DIR"] = ANDROID_CA_DIR
-
-          logVersion(binary, tunnelEnv)
-
-          // http2 instead of the default QUIC: UDP is blocked on many mobile networks.
-          val command =
-              listOf(
-                  binary.absolutePath,
-                  "tunnel",
-                  "--no-autoupdate",
-                  "--protocol",
-                  "http2",
-                  "--url",
-                  "http://127.0.0.1:$localPort",
-              )
-          log.i(TAG, "Starting: ${command.joinToString(" ")}")
-          val builder = ProcessBuilder(command).redirectErrorStream(true)
-          builder.environment().putAll(tunnelEnv)
-          val proc = builder.start()
-          process = proc
-
-          val urlRef = AtomicReference<String?>(null)
-          val urlLatch = CountDownLatch(1)
-          val connectedLatch = CountDownLatch(1)
-          val recent = ArrayDeque<String>()
-
-          // Keep draining output for the whole life of the process: if nobody reads the pipe,
-          // cloudflared blocks on a full buffer and the tunnel silently stalls. Every line is logged.
-          val reader =
-              Thread(
-                  {
-                    try {
-                      proc.inputStream.bufferedReader().forEachLine { line ->
-                        log.i("cloudflared", line)
-                        synchronized(recent) {
-                          recent.addLast(line)
-                          if (recent.size > 15) recent.removeFirst()
-                        }
-                        if (urlRef.get() == null) {
-                          val m = URL_PATTERN.matcher(line)
-                          if (m.find()) {
-                            urlRef.set(m.group())
-                            urlLatch.countDown()
-                          }
-                        }
-                        if (line.contains("Registered tunnel connection")) connectedLatch.countDown()
-                      }
-                    } catch (_: Exception) {
-                      // stream closed when the process ends
-                    }
-                    val code = runCatching { proc.waitFor() }.getOrDefault(-1)
-                    log.w(TAG, "cloudflared exited with code $code")
-                    val wasReady = urlRef.get() != null
-                    urlLatch.countDown()
-                    connectedLatch.countDown()
-                    if (wasReady && !stopping) onExit?.invoke(code)
-                  },
-                  "cloudflared-output",
-              )
-          reader.isDaemon = true
-          reader.start()
-
-          val signalled = urlLatch.await(URL_TIMEOUT_SECONDS, TimeUnit.SECONDS)
-          val url = urlRef.get()
-          if (url == null) {
-            stopping = true
-            proc.destroyForcibly()
-            process = null
-            val lastLine =
-                synchronized(recent) { recent.lastOrNull { it.contains("ERR") } ?: recent.lastOrNull() }
-                    .orEmpty()
-            val reason =
-                if (signalled) "cloudflared exited before it printed a tunnel URL"
-                else "timed out waiting for the tunnel URL"
-            log.e(TAG, "Tunnel failed: $reason. Last output: $lastLine")
-            return@withContext Result.failure(IllegalStateException("$reason. $lastLine".trim()))
-          }
-
-          log.i(TAG, "Tunnel URL assigned: $url (waiting for the edge connection)")
-          val connected = connectedLatch.await(CONNECT_TIMEOUT_SECONDS, TimeUnit.SECONDS)
-          if (connected) log.i(TAG, "Tunnel connection registered; ready.")
-          else log.w(TAG, "No 'Registered tunnel connection' line yet; the URL may take a moment to work.")
-          Result.success(url)
+          if (File(ANDROID_CA_DIR).isDirectory) env2["SSL_CERT_DIR"] = ANDROID_CA_DIR
+          logVersion(binary, env2)
+          tunnelEnv = env2
         } catch (e: Exception) {
-          log.e(TAG, "Failed to start cloudflared", e)
-          Result.failure(IllegalStateException("Failed to start cloudflared: ${e.message}", e))
+          log.e(TAG, "Failed to prepare cloudflared", e)
+          return@withContext Result.failure(IllegalStateException("Failed to prepare cloudflared: ${e.message}", e))
         }
+
+        var last: Attempt.Failed? = null
+        for (attempt in 1..MAX_ATTEMPTS) {
+          if (attempt > 1) {
+            val pause = RETRY_PAUSES_SECONDS[attempt - 2]
+            val why = if (last?.rateLimited == true) "Cloudflare is rate-limiting new free tunnels" else "tunnel creation failed"
+            log.w(TAG, "$why; retrying in ${pause}s (attempt $attempt of $MAX_ATTEMPTS)")
+            onProgress("$why, retrying in ${pause}s (attempt $attempt/$MAX_ATTEMPTS)")
+            delay(pause * 1000L)
+          } else {
+            onProgress("creating the tunnel...")
+          }
+          stopping = false
+          when (val result = attemptOnce(binary, tunnelEnv, localPort, onExit)) {
+            is Attempt.Ready -> return@withContext Result.success(result.url)
+            is Attempt.Failed -> {
+              last = result
+              if (!result.retryable) break
+            }
+          }
+        }
+
+        val failure = last ?: Attempt.Failed("unknown error", retryable = false, rateLimited = false)
+        val message =
+            if (failure.rateLimited) {
+              "Cloudflare rejected the creation of a free tunnel (HTTP 429) $MAX_ATTEMPTS times in a row. " +
+                  "Wait a few minutes (or switch between Wi-Fi and mobile data) and press Start again."
+            } else {
+              failure.message
+            }
+        log.e(TAG, "Giving up: $message")
+        Result.failure(IllegalStateException(message))
       }
+
+  private sealed class Attempt {
+    class Ready(val url: String) : Attempt()
+
+    class Failed(val message: String, val retryable: Boolean, val rateLimited: Boolean) : Attempt()
+  }
+
+  /** One launch of cloudflared. Returns the public URL once the tunnel is registered, or a failure. */
+  private fun attemptOnce(
+      binary: File,
+      tunnelEnv: Map<String, String>,
+      localPort: Int,
+      onExit: ((Int) -> Unit)?,
+  ): Attempt {
+    return try {
+      // http2 instead of the default QUIC: UDP is blocked on many mobile networks.
+      val command =
+          listOf(
+              binary.absolutePath,
+              "tunnel",
+              "--no-autoupdate",
+              "--protocol",
+              "http2",
+              "--url",
+              "http://127.0.0.1:$localPort",
+          )
+      log.i(TAG, "Starting: ${command.joinToString(" ")}")
+      val builder = ProcessBuilder(command).redirectErrorStream(true)
+      builder.environment().putAll(tunnelEnv)
+      val proc = builder.start()
+      process = proc
+
+      val urlRef = AtomicReference<String?>(null)
+      val urlLatch = CountDownLatch(1)
+      val connectedLatch = CountDownLatch(1)
+      val recent = ArrayDeque<String>()
+
+      // Keep draining output for the whole life of the process: if nobody reads the pipe,
+      // cloudflared blocks on a full buffer and the tunnel silently stalls. Every line is logged.
+      val reader =
+          Thread(
+              {
+                try {
+                  proc.inputStream.bufferedReader().forEachLine { line ->
+                    log.i("cloudflared", line)
+                    synchronized(recent) {
+                      recent.addLast(line)
+                      if (recent.size > 15) recent.removeFirst()
+                    }
+                    if (urlRef.get() == null) {
+                      val m = URL_PATTERN.matcher(line)
+                      if (m.find()) {
+                        urlRef.set(m.group())
+                        urlLatch.countDown()
+                      }
+                    }
+                    if (line.contains("Registered tunnel connection")) connectedLatch.countDown()
+                  }
+                } catch (_: Exception) {
+                  // stream closed when the process ends
+                }
+                val code = runCatching { proc.waitFor() }.getOrDefault(-1)
+                log.w(TAG, "cloudflared exited with code $code")
+                val wasReady = urlRef.get() != null
+                urlLatch.countDown()
+                connectedLatch.countDown()
+                if (wasReady && !stopping) onExit?.invoke(code)
+              },
+              "cloudflared-output",
+          )
+      reader.isDaemon = true
+      reader.start()
+
+      val signalled = urlLatch.await(URL_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+      val url = urlRef.get()
+      if (url == null) {
+        stopping = true
+        proc.destroyForcibly()
+        process = null
+        val lines = synchronized(recent) { recent.toList() }
+        val lastLine = lines.lastOrNull { it.contains("ERR") || it.contains("failed") } ?: lines.lastOrNull().orEmpty()
+        val joined = lines.joinToString("\n")
+        val rateLimited = joined.contains("status 429")
+        val transient =
+            rateLimited ||
+                Regex("status 5\\d\\d").containsMatchIn(joined) ||
+                joined.contains("failed to request quick Tunnel") ||
+                joined.contains("failed to unmarshal quick Tunnel") ||
+                !signalled
+        val reason =
+            if (signalled) "cloudflared exited before it printed a tunnel URL"
+            else "timed out waiting for the tunnel URL"
+        log.e(TAG, "Tunnel attempt failed: $reason. Last output: $lastLine")
+        return Attempt.Failed("$reason. $lastLine".trim(), retryable = transient, rateLimited = rateLimited)
+      }
+
+      log.i(TAG, "Tunnel URL assigned: $url (waiting for the edge connection)")
+      val connected = connectedLatch.await(CONNECT_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+      if (connected) log.i(TAG, "Tunnel connection registered.")
+      else log.w(TAG, "No 'Registered tunnel connection' line yet; the URL may take a moment to work.")
+      Attempt.Ready(url)
+    } catch (e: Exception) {
+      log.e(TAG, "Failed to start cloudflared", e)
+      Attempt.Failed("Failed to start cloudflared: ${e.message}", retryable = false, rateLimited = false)
+    }
+  }
 
   fun stop() {
     stopping = true
@@ -361,6 +426,10 @@ class CloudflaredTunnelManager(private val context: Context) {
     // lookahead skips https://api.trycloudflare.com, which cloudflared also prints (e.g. in errors).
     val URL_PATTERN: Pattern = Pattern.compile("https://(?!api\\.)[a-z0-9-]+\\.trycloudflare\\.com")
     val SHA256_PATTERN: Pattern = Pattern.compile("[0-9a-f]{64}")
+    const val MAX_ATTEMPTS = 5
+
+    // Pauses before attempts 2..5. A rate limit seen from another network cleared within ~15 s.
+    val RETRY_PAUSES_SECONDS = intArrayOf(5, 15, 30, 45)
     const val URL_TIMEOUT_SECONDS = 30L
     const val CONNECT_TIMEOUT_SECONDS = 15L
   }

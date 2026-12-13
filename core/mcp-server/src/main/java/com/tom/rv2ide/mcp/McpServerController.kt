@@ -21,7 +21,8 @@ import java.util.concurrent.CopyOnWriteArraySet
 sealed class McpServerState {
   object Stopped : McpServerState()
 
-  object Starting : McpServerState()
+  /** [detail] says what is going on (e.g. "retrying in 15s") and may be empty. */
+  data class Starting(val detail: String = "") : McpServerState()
 
   data class Running(val publicUrl: String, val localPort: Int, val token: String) : McpServerState() {
     /** URL that already carries the secret: paste this into a Claude custom connector. */
@@ -80,7 +81,7 @@ class McpServerController private constructor(appContext: Context) {
   ) {
     synchronized(this) {
       if (state is McpServerState.Starting || state is McpServerState.Running) return
-      state = McpServerState.Starting
+      state = McpServerState.Starting()
     }
 
     log.i(TAG, "Start requested. shell=$shellPath, cloudflared(terminal)=$cloudflaredPath")
@@ -98,7 +99,13 @@ class McpServerController private constructor(appContext: Context) {
         log.i(TAG, "HTTP server listening on 127.0.0.1:$port")
 
         val tunnelResult =
-            tunnel.start(port, cloudflaredPath?.let { File(it) }, env) { exitCode -> onTunnelDied(exitCode) }
+            tunnel.start(
+                port,
+                cloudflaredPath?.let { File(it) },
+                env,
+                onExit = { exitCode -> onTunnelDied(exitCode) },
+                onProgress = { detail -> state = McpServerState.Starting(detail) },
+            )
         if (tunnelResult.isFailure) {
           val detail = tunnelResult.exceptionOrNull()?.message
           log.e(TAG, "Tunnel could not be started: $detail")
@@ -109,8 +116,11 @@ class McpServerController private constructor(appContext: Context) {
         }
 
         val publicUrl = tunnelResult.getOrThrow()
+        val token = auth.getOrCreateToken()
+        state = McpServerState.Starting("waiting for the public URL to become reachable...")
+        awaitPublicUrl(publicUrl, token)
         log.i(TAG, "Server is up. Public host: $publicUrl")
-        state = McpServerState.Running(publicUrl = publicUrl, localPort = port, token = auth.getOrCreateToken())
+        state = McpServerState.Running(publicUrl = publicUrl, localPort = port, token = token)
       } catch (e: Exception) {
         log.e(TAG, "Failed to start the MCP server", e)
         runCatching { httpServer.stopServer() }
@@ -119,6 +129,40 @@ class McpServerController private constructor(appContext: Context) {
         state = McpServerState.Failed(shortMessage(e.message, "failed to start the MCP server"))
       }
     }
+  }
+
+  /**
+   * A fresh *.trycloudflare.com name needs ~10-20 s before it resolves everywhere. Before reporting
+   * "Running", send a GET to our own endpoint through the tunnel: the server answers 405 only if the
+   * request really travelled public URL -> Cloudflare -> tunnel -> this server (and passed auth).
+   * Gives up after [PUBLIC_URL_TIMEOUT_MS] with a warning; this device's DNS may lag behind others.
+   */
+  private fun awaitPublicUrl(publicUrl: String, token: String) {
+    val deadline = System.currentTimeMillis() + PUBLIC_URL_TIMEOUT_MS
+    var attempt = 0
+    var lastNote = ""
+    while (System.currentTimeMillis() < deadline) {
+      attempt++
+      try {
+        val conn = java.net.URI("$publicUrl/mcp/$token").toURL().openConnection() as java.net.HttpURLConnection
+        conn.connectTimeout = 4000
+        conn.readTimeout = 4000
+        conn.requestMethod = "GET"
+        val code = conn.responseCode
+        conn.disconnect()
+        if (code == 405) {
+          log.i(TAG, "Public URL reachable end to end (attempt $attempt).")
+          return
+        }
+        lastNote = "HTTP $code"
+      } catch (e: Exception) {
+        lastNote = e.javaClass.simpleName + ": " + (e.message ?: "")
+      }
+      if (attempt % 3 == 1) log.i(TAG, "Public URL not reachable yet ($lastNote); waiting...")
+      Thread.sleep(2000)
+    }
+    log.w(TAG, "Public URL still not reachable from this device after ${PUBLIC_URL_TIMEOUT_MS / 1000}s ($lastNote). " +
+        "It may still work for Claude; if the connector fails, press Stop and Start again.")
   }
 
   /** cloudflared died after the tunnel was up: the public URL is dead, so shut everything down. */
@@ -156,6 +200,7 @@ class McpServerController private constructor(appContext: Context) {
   companion object {
     private const val TAG = "server"
     private const val START_TIMEOUT_MS = 5000
+    private const val PUBLIC_URL_TIMEOUT_MS = 45_000L
 
     @Volatile private var instance: McpServerController? = null
 

@@ -138,7 +138,8 @@ class McpServerFragment : Fragment(R.layout.fragment_mcp_server) {
         setResultButtonsEnabled(false)
       }
       is McpServerState.Starting -> {
-        statusText.setText(R.string.mcp_status_starting)
+        if (state.detail.isBlank()) statusText.setText(R.string.mcp_status_starting)
+        else statusText.text = getString(R.string.mcp_status_starting_detail, state.detail)
         startStopButton.isEnabled = false
         setResultButtonsEnabled(false)
       }
